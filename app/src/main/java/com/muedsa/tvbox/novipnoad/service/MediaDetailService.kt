@@ -148,7 +148,7 @@ class MediaDetailService(
                         title = "Next&Previous",
                         list = navItemCards,
                         cardWidth = NoVipNoadConst.CARD_WIDTH,
-                        cardHeight = NoVipNoadConst.CARD_HEIGHT,
+                        cardHeight = NoVipNoadConst.CARD_HEIGHT / 2,
                         cardType = MediaCardType.NOT_IMAGE
                     )
                 )
