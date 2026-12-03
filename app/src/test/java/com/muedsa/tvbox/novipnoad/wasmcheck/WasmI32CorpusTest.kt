@@ -23,9 +23,12 @@ class WasmI32CorpusTest {
     @Test
     fun matchesV8() {
         val module = WasmModule(resource("wasm/i32-corpus.wasm"))
-        val interpreter = MiniInterpreter(module) { cp, cl, vp, vl ->
-            error("语料不应调用导入函数: $cp/$cl/$vp/$vl")
-        }
+        val interpreter = MiniInterpreter(
+            module = module,
+            host = { cp, cl, vp, vl ->
+                error("语料不应调用导入函数: $cp/$cl/$vp/$vl")
+            },
+        )
 
         var checked = 0
         var traps = 0

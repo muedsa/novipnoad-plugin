@@ -262,7 +262,9 @@ class MediaDetailService(
         encryptedJs: String,
     ): Pair<String, VKey> {
         val extractor = CkeyVkeyExtractor.fromJs(encryptedJs)
-            val (ckey, vkeyStr) = extractor.deriveKeys()
+        // 脚本版本与指纹是判断「站点改版」的关键信息，先记下来再派生
+        Timber.tag("ckey").d("variant=${extractor.variant()} fingerprint=${extractor.fingerprint()}")
+        val (ckey, vkeyStr) = extractor.deriveKeys()
         Timber.tag("ckey").d(ckey)
         Timber.tag("vkey").d(vkeyStr)
         val vkey = LenientJson.decodeFromString<VKey>(vkeyStr)
@@ -285,10 +287,23 @@ class MediaDetailService(
             .html()
         val jsApi = JSAPI_REGEX.find(playerPageBodyHtml)?.groups?.get(1)?.value
             ?: throw RuntimeException("解析播放信息失败 jsapi")
+        // jsapi 是脚本资源：必须用资源式请求头。带文档导航标记
+        // （Accept: text/html + Upgrade-Insecure-Requests: 1）会被播放器域名的 WAF 403。
         val jsApiContent =
             "${jsApi}?ckey=${ckey.uppercase()}&ref=${vkey.ref}&ip=${vkey.ip}&time=${vkey.time}"
                 .toRequestBuild()
-                .feignChrome(referer = "${NoVipNoadConst.URL}/")
+                .header("User-Agent", ChromeUserAgent)
+                .header("Referer", "${NoVipNoadConst.URL}/")
+                .header("Accept", "*/*")
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .header("Cache-Control", "no-cache")
+                .header("Pragma", "no-cache")
+                .header("Priority", "u=0, i")
+                .header(
+                    "Sec-Ch-Ua",
+                    "\"Chromium\";v=\"130\", \"Google Chrome\";v=\"130\", \"Not?A_Brand\";v=\"99\""
+                )
+                .header("Sec-Ch-Ua-Platform", "\"Windows\"")
                 .get(okHttpClient = okHttpClient)
                 .checkSuccess()
                 .stringBody()

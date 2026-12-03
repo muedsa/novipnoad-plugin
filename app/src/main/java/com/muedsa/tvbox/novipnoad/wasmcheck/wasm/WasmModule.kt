@@ -16,7 +16,9 @@ internal class FuncType(
  *  - Type     (1)  函数签名，`call` 的实参个数与 `call_indirect` 的类型比较都依赖它
  *  - Import   (2)
  *  - Function (3)  每个定义函数的签名索引
+ *  - Table    (4)  间接调用表（`call_indirect`）
  *  - Export   (7)
+ *  - Element  (9)  给间接调用表填函数索引
  *  - Code     (10)
  *  - Data     (11)
  *
@@ -32,6 +34,9 @@ internal class WasmModule(input: ByteArray) {
 
     /** 函数索引（导入函数在前）-> Type 段下标。 */
     private val funcTypeIndices = mutableListOf<Int>()
+
+    /** 间接调用表；值为函数索引，-1 表示未初始化（null）。 */
+    private var table = IntArray(0)
 
     var numImportedFuncs = 0
         private set
@@ -55,7 +60,9 @@ internal class WasmModule(input: ByteArray) {
                 1 -> parseTypes(r)
                 2 -> parseImport(r)
                 3 -> parseFunctions(r)
+                4 -> parseTable(r)
                 7 -> parseExport(r)
+                9 -> parseElement(r)
                 10 -> parseCode(r)
                 11 -> parseData(r)
             }
@@ -67,6 +74,13 @@ internal class WasmModule(input: ByteArray) {
 
     fun funcType(funcIdx: Int): FuncType? =
         types.getOrNull(funcTypeIndices.getOrNull(funcIdx) ?: -1)
+
+    /** 读取间接调用表的第 [index] 项；越界或未初始化（null）时返回 null。 */
+    fun tableEntry(index: Int): Int? {
+        if (index < 0 || index >= table.size) return null
+        val value = table[index]
+        return if (value < 0) null else value
+    }
 
     /** 导出函数索引，找不到返回 null。 */
     fun exportFunc(name: String): Int? = exports[name]
@@ -116,7 +130,7 @@ internal class WasmModule(input: ByteArray) {
                     funcTypeIndices.add(r.u32())
                     numImportedFuncs++
                 }
-                1 -> { r.u8(); skipLimits(r) }         // table
+                1 -> readTableType(r)                   // table
                 2 -> skipLimits(r)                     // memory
                 3 -> { r.u8(); r.u8() }                // global
                 else -> error("不支持的导入种类")
@@ -126,6 +140,62 @@ internal class WasmModule(input: ByteArray) {
 
     private fun parseFunctions(r: Reader) {
         repeat(r.u32()) { funcTypeIndices.add(r.u32()) }
+    }
+
+    private fun parseTable(r: Reader) {
+        repeat(r.u32()) { readTableType(r) }
+    }
+
+    /** 读取表定义（元素类型 funcref + limits），并按最小长度分配间接调用表。 */
+    private fun readTableType(r: Reader) {
+        val elemType = r.u8()
+        require(elemType == FUNCREF) { "不支持的表的元素类型 0x${elemType.toString(16)}" }
+        val flags = r.u8()
+        val min = r.u32()
+        if (flags and 1 != 0) r.u32()                  // max
+        table = IntArray(min) { -1 }
+    }
+
+    /**
+     * 解析 Element 段，把函数索引写进间接调用表。
+     *
+     * 只处理 flag 0（表 0 + i32.const 偏移 + 隐式 funcref）与 flag 2
+     * （显式表索引 + 偏移 + elemkind + 函数索引）；其余编码暂无需求。
+     */
+    private fun parseElement(r: Reader) {
+        repeat(r.u32()) {
+            when (val flags = r.u32()) {
+                0 -> writeTable(readOffsetExpr(r), readFuncIndices(r))
+                2 -> {
+                    val tableIdx = r.u32()
+                    require(tableIdx == 0) { "不支持的间接调用表索引 #$tableIdx" }
+                    val offset = readOffsetExpr(r)
+                    val elemKind = r.u8()
+                    require(elemKind == 0) { "不支持的 element 种类 0x${elemKind.toString(16)}" }
+                    writeTable(offset, readFuncIndices(r))
+                }
+                else -> error("不支持的 element 段标志 $flags")
+            }
+        }
+    }
+
+    /** 读取 `i32.const N; end` 形式的表偏移表达式。 */
+    private fun readOffsetExpr(r: Reader): Int {
+        val op = r.u8()
+        require(op == 0x41) { "不支持的 table 偏移表达式 0x${op.toString(16)}" }
+        val offset = r.s32()
+        require(r.u8() == 0x0B) { "table 偏移表达式缺少 end" }
+        return offset
+    }
+
+    private fun readFuncIndices(r: Reader): IntArray =
+        IntArray(r.u32()) { r.u32() }
+
+    private fun writeTable(offset: Int, funcs: IntArray) {
+        require(offset >= 0 && offset + funcs.size <= table.size) {
+            "element 段写入越界：偏移 $offset，长度 ${funcs.size}"
+        }
+        funcs.copyInto(table, offset)
     }
 
     private fun parseExport(r: Reader) {
@@ -201,6 +271,7 @@ internal class WasmModule(input: ByteArray) {
 
         private const val EMPTY_BLOCK = -64            // 0x40 的 s33 编码
         private const val FUNC_FORM = 0x60
+        private const val FUNCREF = 0x70
         private const val RUN_EXPORT = "run"
 
         fun valTypeName(valType: Int): String = when (valType) {

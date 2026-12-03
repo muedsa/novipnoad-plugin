@@ -6,14 +6,18 @@ package com.muedsa.tvbox.novipnoad.wasmcheck.wasm
  * 已支持的指令：
  *  - 常量 / 局部变量：`i32.const`、`local.get`、`local.set`、`local.tee`
  *  - 栈操作：`drop`、`select`
- *  - 控制流：`block` / `loop` / `if` / `else` / `end` / `br` / `br_if` / `return` / `call`、
- *    `nop`、`unreachable`；块可带 0 或 1 个 i32 结果，`br` 会按目标块的元数搬运栈值
+ *  - 控制流：`block` / `loop` / `if` / `else` / `end` / `br` / `br_if` / `return`、
+ *    `call`、`call_indirect`（含间接调用表与签名校验）、`nop`、`unreachable`；
+ *    块可带 0 或 1 个 i32 结果，`br` 会按目标块的元数搬运栈值
  *  - i32 全部数值指令：clz / ctz / popcnt / add / sub / mul / div_s / div_u / rem_s / rem_u /
  *    and / or / xor / shl / shr_s / shr_u / rotl / rotr、eqz 与全部有符号/无符号比较
  *  - i32.extend8_s、i32.extend16_s
- *  - i32.load8_u、i32.store8
+ *  - i32 读写：i32.load / i32.load8_s / i32.load8_u / i32.load16_s / i32.load16_u /
+ *    i32.store / i32.store8 / i32.store16（含越界 trap）
  *
- * 尚未支持：i64 / f32 / f64、32 位以上访存、`br_table`、`call_indirect`、
+ * 导入函数按签名分派：`env.auth(i32,i32,i32,i32)` 与 `env.step(i32,i32)->i32`。
+ *
+ * 尚未支持：i64 / f32 / f64、64 位访存、`br_table`、
  * `memory.size` / `memory.grow`、引用类型指令。遇到时会抛出带指令名的异常。
  *
  * 语义严格按规范实现，包括除零 / 溢出 / 越界 / unreachable 的 trap。
@@ -21,7 +25,12 @@ package com.muedsa.tvbox.novipnoad.wasmcheck.wasm
 internal class MiniInterpreter(
     private val module: WasmModule,
     private val host: (Int, Int, Int, Int) -> Unit,
+    private val step: ((Int, Int) -> Int)? = null,
+    private val maxSteps: Int = MAX_STEPS,
 ) {
+
+    /** 已执行指令数；用于给异常 wasm 的死循环兜底。 */
+    private var steps = 0
 
     /** 入口：调用导出函数 `run(i32)`，结果由 [host] 回调读取内存得到。 */
     fun run(funcIdx: Int, arg0: Int) {
@@ -30,6 +39,7 @@ internal class MiniInterpreter(
 
     /** 按函数索引调用（供测试与调试），返回 0 或 1 个 i32 结果。 */
     internal fun invoke(funcIdx: Int, args: IntArray): IntArray {
+        steps = 0
         val bodyIdx = module.codeIndexOf(funcIdx)
         require(bodyIdx in module.bodies.indices) { "函数索引越界: #$funcIdx" }
         val type = module.funcType(funcIdx)
@@ -134,9 +144,64 @@ internal class MiniInterpreter(
             }
         }
 
+        /**
+         * `call` 与 `call_indirect` 共用的函数调用。
+         *
+         * [expected] 是间接调用期望的签名，为 null 时不做类型校验。
+         */
+        fun callFunction(callee: Int, expected: FuncType?) {
+            val calleeType = module.funcType(callee) ?: error("缺少函数 #$callee 的签名")
+            if (expected != null && !sameFuncType(expected, calleeType)) {
+                throw WasmTrapException("indirect call type mismatch")
+            }
+            if (callee < module.numImportedFuncs) {
+                if (calleeType.paramCount == HOST_PARAM_COUNT && calleeType.resultCount == 0) {
+                    val vl = pop()
+                    val vp = pop()
+                    val cl = pop()
+                    val cp = pop()
+                    host(cp, cl, vp, vl)
+                    return
+                }
+                if (calleeType.paramCount == STEP_PARAM_COUNT && calleeType.resultCount == 1) {
+                    // v5：env.step(i32 index, i32 state) -> i32
+                    val callback = step
+                        ?: error("导入函数 #$callee 需要 env.step 回调，当前调用未提供")
+                    val state = pop()
+                    val index = pop()
+                    push(callback(index, state))
+                    return
+                }
+                error(
+                    "不支持的导入函数 #$callee：仅支持 env.auth(i32,i32,i32,i32) " +
+                            "与 env.step(i32,i32)->i32",
+                )
+            }
+            val calleeBodyIdx = module.codeIndexOf(callee)
+            require(calleeBodyIdx in module.bodies.indices) { "函数索引越界: #$callee" }
+            calleeType.params.forEach {
+                module.requireI32(it, "被调用函数 #$callee 的参数类型")
+            }
+            require(calleeType.resultCount <= 1) {
+                "被调用函数 #$callee 有 ${calleeType.resultCount} 个返回值"
+            }
+            calleeType.results.forEach {
+                module.requireI32(it, "被调用函数 #$callee 的返回类型")
+            }
+            val argv = IntArray(calleeType.paramCount)
+            for (i in argv.indices.reversed()) argv[i] = pop()
+            val calleeLocals = IntArray(argv.size + module.extraLocalsCount[calleeBodyIdx])
+            argv.copyInto(calleeLocals)
+            invokeBody(callee, calleeBodyIdx, calleeLocals, callDepth + 1).forEach { push(it) }
+        }
+
         var pc = 0
         while (pc < instrs.size) {
             val ins = instrs[pc]
+            steps++
+            if (steps > maxSteps) {
+                throw WasmTrapException("执行步数超过上限 $maxSteps，疑似异常 wasm 死循环")
+            }
             when (ins.op) {
                 // ---------- 控制流 ----------
                 0x00 -> throw WasmTrapException("unreachable")
@@ -177,41 +242,13 @@ internal class MiniInterpreter(
                     pc = instrs.size; continue
                 }                                                     // return
 
-                0x10 -> {                                             // call
-                    val callee = ins.imm
-                    if (callee < module.numImportedFuncs) {
-                        val calleeType = module.funcType(callee)
-                            ?: error("缺少导入函数 #$callee 的签名")
-                        require(
-                            calleeType.paramCount == HOST_PARAM_COUNT && calleeType.resultCount == 0,
-                        ) { "不支持的导入函数 #$callee：仅支持 env.auth(i32,i32,i32,i32)" }
-                        val vl = pop()
-                        val vp = pop()
-                        val cl = pop()
-                        val cp = pop()
-                        host(cp, cl, vp, vl)
-                    } else {
-                        val calleeBodyIdx = module.codeIndexOf(callee)
-                        require(calleeBodyIdx in module.bodies.indices) { "函数索引越界: #$callee" }
-                        val calleeType = module.funcType(callee)
-                            ?: error("缺少函数 #$callee 的签名")
-                        calleeType.params.forEach {
-                            module.requireI32(it, "被调用函数 #$callee 的参数类型")
-                        }
-                        require(calleeType.resultCount <= 1) {
-                            "被调用函数 #$callee 有 ${calleeType.resultCount} 个返回值"
-                        }
-                        calleeType.results.forEach {
-                            module.requireI32(it, "被调用函数 #$callee 的返回类型")
-                        }
-                        val argv = IntArray(calleeType.paramCount)
-                        for (i in argv.indices.reversed()) argv[i] = pop()
-                        val calleeLocals =
-                            IntArray(argv.size + module.extraLocalsCount[calleeBodyIdx])
-                        argv.copyInto(calleeLocals)
-                        invokeBody(callee, calleeBodyIdx, calleeLocals, callDepth + 1)
-                            .forEach { push(it) }
-                    }
+                0x10 -> callFunction(ins.imm, null)                   // call
+                0x11 -> {                                             // call_indirect
+                    val expected = module.types.getOrNull(ins.imm)
+                        ?: error("间接调用缺少类型 #${ins.imm}")
+                    val callee = module.tableEntry(pop())
+                        ?: throw WasmTrapException("undefined element")
+                    callFunction(callee, expected)
                 }
 
                 // ---------- 栈操作 / 变量 ----------
@@ -231,11 +268,23 @@ internal class MiniInterpreter(
                     push(value)
                 }
 
-                // ---------- 内存（8 位）----------
-                0x2D -> push(loadUnsigned8(effectiveAddress(pop(), ins.imm)))
-                0x3A -> {                                             // i32.store8
+                // ---------- 内存（i32 读写）----------
+                0x28 -> push(loadInt32(effectiveAddress(pop(), ins.imm)))         // i32.load
+                0x2C -> push(loadInt8Signed(effectiveAddress(pop(), ins.imm)))    // i32.load8_s
+                0x2D -> push(loadUnsigned8(effectiveAddress(pop(), ins.imm)))     // i32.load8_u
+                0x2E -> push(loadInt16Signed(effectiveAddress(pop(), ins.imm)))   // i32.load16_s
+                0x2F -> push(loadInt16Unsigned(effectiveAddress(pop(), ins.imm))) // i32.load16_u
+                0x36 -> {                                                         // i32.store
+                    val value = pop()
+                    storeInt32(effectiveAddress(pop(), ins.imm), value)
+                }
+                0x3A -> {                                                         // i32.store8
                     val value = pop()
                     store8(effectiveAddress(pop(), ins.imm), value)
+                }
+                0x3B -> {                                                         // i32.store16
+                    val value = pop()
+                    storeInt16(effectiveAddress(pop(), ins.imm), value)
                 }
 
                 0x41 -> push(ins.imm)                                 // i32.const
@@ -304,8 +353,14 @@ internal class MiniInterpreter(
             val imm: Int = when (op) {
                 0x41 -> r.s32()                                        // i32.const
                 0x20, 0x21, 0x22, 0x10, 0x0C, 0x0D -> r.u32()          // get/set/tee/call/br/br_if
+                0x11 -> {                                              // call_indirect
+                    val typeIdx = r.u32()
+                    val tableIdx = r.u32()
+                    require(tableIdx == 0) { "不支持的间接调用表索引 #$tableIdx" }
+                    typeIdx
+                }
                 0x02, 0x03, 0x04 -> r.s33().also { arity = module.blockArity(it) }
-                0x2D, 0x3A -> {
+                0x28, 0x2C, 0x2D, 0x2E, 0x2F, 0x36, 0x3A, 0x3B -> {
                     r.u32(); r.u32()                                   // align + offset
                 }
                 0x00, 0x01, 0x05, 0x0B, 0x0F, 0x1A, 0x1B,
@@ -322,21 +377,14 @@ internal class MiniInterpreter(
         val label = if (name.isEmpty()) "" else " ($name)"
         return IllegalStateException(
             "不支持的 Wasm 指令 0x${hex(op)}$label，函数体偏移 $offset。" +
-                    "当前引擎已支持 i32 全部数值指令与控制流；" +
-                    "i64 / f32 / f64 / 32 位以上访存 / br_table / call_indirect / " +
+                    "当前引擎已支持 i32 全部数值指令、i32 读写、call 与 call_indirect；" +
+                    "i64 / f32 / f64 / 64 位访存 / br_table / " +
                     "memory.size / memory.grow 尚未实现。",
         )
     }
 
     private fun describe(op: Int): String = when (op) {
         0x0E -> "br_table"
-        0x11 -> "call_indirect"
-        0x28 -> "i32.load"
-        0x2C -> "i32.load8_s"
-        0x2E -> "i32.load16_s"
-        0x2F -> "i32.load16_u"
-        0x36 -> "i32.store"
-        0x3B -> "i32.store16"
         0x3C, 0x3D, 0x3E -> "i64.store8/16/32"
         0x3F -> "memory.size"
         0x40 -> "memory.grow"
@@ -355,21 +403,64 @@ internal class MiniInterpreter(
         else -> ""
     }
 
+    /** 两个函数签名是否完全一致（`call_indirect` 的类型校验）。 */
+    private fun sameFuncType(a: FuncType, b: FuncType): Boolean =
+        a.params.contentEquals(b.params) && a.results.contentEquals(b.results)
+
     private fun effectiveAddress(base: Int, offset: Int): Long =
         (base.toLong() and 0xFFFFFFFFL) + (offset.toLong() and 0xFFFFFFFFL)
 
-    private fun loadUnsigned8(address: Long): Int {
-        if (address < 0 || address >= module.memory.size) {
+    /** 访存前检查 `[address, address + length)` 是否都在线性内存内。 */
+    private fun requireRange(address: Long, length: Int) {
+        if (address < 0 || address + length > module.memory.size) {
             throw WasmTrapException("out of bounds memory access")
         }
+    }
+
+    private fun loadUnsigned8(address: Long): Int {
+        requireRange(address, 1)
         return module.memory[address.toInt()].toInt() and 0xFF
     }
 
+    private fun loadInt8Signed(address: Long): Int = loadUnsigned8(address).toByte().toInt()
+
+    private fun loadInt16Unsigned(address: Long): Int {
+        requireRange(address, 2)
+        val offset = address.toInt()
+        return (module.memory[offset].toInt() and 0xFF) or
+                ((module.memory[offset + 1].toInt() and 0xFF) shl 8)
+    }
+
+    private fun loadInt16Signed(address: Long): Int = loadInt16Unsigned(address).toShort().toInt()
+
+    private fun loadInt32(address: Long): Int {
+        requireRange(address, 4)
+        val offset = address.toInt()
+        return (module.memory[offset].toInt() and 0xFF) or
+                ((module.memory[offset + 1].toInt() and 0xFF) shl 8) or
+                ((module.memory[offset + 2].toInt() and 0xFF) shl 16) or
+                ((module.memory[offset + 3].toInt() and 0xFF) shl 24)
+    }
+
     private fun store8(address: Long, value: Int) {
-        if (address < 0 || address >= module.memory.size) {
-            throw WasmTrapException("out of bounds memory access")
-        }
+        requireRange(address, 1)
         module.memory[address.toInt()] = value.toByte()
+    }
+
+    private fun storeInt16(address: Long, value: Int) {
+        requireRange(address, 2)
+        val offset = address.toInt()
+        module.memory[offset] = value.toByte()
+        module.memory[offset + 1] = (value ushr 8).toByte()
+    }
+
+    private fun storeInt32(address: Long, value: Int) {
+        requireRange(address, 4)
+        val offset = address.toInt()
+        module.memory[offset] = value.toByte()
+        module.memory[offset + 1] = (value ushr 8).toByte()
+        module.memory[offset + 2] = (value ushr 16).toByte()
+        module.memory[offset + 3] = (value ushr 24).toByte()
     }
 
     private fun divideSigned(x: Int, y: Int): Int {
@@ -399,5 +490,7 @@ internal class MiniInterpreter(
     private companion object {
         const val MAX_CALL_DEPTH = 512
         const val HOST_PARAM_COUNT = 4
+        const val STEP_PARAM_COUNT = 2
+        const val MAX_STEPS = 50_000_000
     }
 }

@@ -44,7 +44,8 @@ const section = (id, payload) => [id, ...lebU(payload.length), ...payload];
 
 // ---------- 模块构造 ----------
 // funcs: [{ name, params: [valtype], results: [valtype], locals: [[count, valtype]], body: [byte] }]
-function buildModule(funcs, dataSegments = []) {
+// tableEntries: 间接调用表内容（函数索引），为空时不生成 Table / Element 段
+function buildModule(funcs, dataSegments = [], tableEntries = []) {
   const typeKeys = new Map();
   const types = [];
   const typeIndexOf = (f) => {
@@ -72,13 +73,23 @@ function buildModule(funcs, dataSegments = []) {
   const dataEntries = dataSegments.flatMap(({ offset, bytes }) => [
     0x00, 0x41, ...lebS(offset), 0x0b, ...vecBytes(bytes),
   ]);
+  // Table 段：1 个 funcref 表，min = 表项数
+  // Element 段：flag 0（表 0 + i32.const 0 偏移 + 函数索引向量）
+  const tableSection = tableEntries.length
+    ? [section(4, [0x01, 0x70, 0x00, ...lebU(tableEntries.length)])]
+    : [];
+  const elementSection = tableEntries.length
+    ? [section(9, [0x01, 0x00, 0x41, 0x00, 0x0b, ...vecBytes(tableEntries.flatMap((i) => lebU(i)))])]
+    : [];
 
   const parts = [
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     section(1, [...lebU(types.length), ...types.flat()]),
     section(3, vecBytes(typeIdx.flatMap((t) => lebU(t)))),
+    ...tableSection,
     section(5, [0x01, 0x00, 0x01]),                 // 1 个 memory，min = 1 页
     section(7, [...lebU(funcs.length), ...exportEntries]),
+    ...elementSection,
     section(10, [...lebU(bodies.length), ...bodies.flat()]),
   ];
   if (dataEntries.length) parts.push(section(11, [...lebU(dataSegments.length), ...dataEntries]));
@@ -229,6 +240,41 @@ ctl('mem_store8_readback', [I32, I32], [I32], [], [
   0x20, 0x00, 0x2d, 0x00, 0x00,
 ], [[256, 0xff], [257, 0x100], [258, -1], [65535, 7], [65536, 1], [-1, 1]]);
 
+// 内存：32 / 16 位读写（data 段 8..15 是 0x12345678 与有符号字节样本）
+ctl('mem_load32', [I32], [I32], [], [0x20, 0x00, 0x28, 0x02, 0x00],
+  [[8], [0], [100], [65534], [-1]]);
+ctl('mem_load32_offset', [I32], [I32], [], [0x20, 0x00, 0x28, 0x02, 0x04],
+  [[4], [0], [65532]]);
+ctl('mem_load8_s', [I32], [I32], [], [0x20, 0x00, 0x2c, 0x00, 0x00],
+  [[8], [4], [12], [15], [0], [100]]);
+ctl('mem_load16_u', [I32], [I32], [], [0x20, 0x00, 0x2f, 0x01, 0x00],
+  [[8], [12], [13], [0], [65535]]);
+ctl('mem_load16_s', [I32], [I32], [], [0x20, 0x00, 0x2e, 0x01, 0x00],
+  [[8], [12], [13], [0]]);
+ctl('mem_store32_readback', [I32, I32], [I32], [], [
+  0x20, 0x00, 0x20, 0x01, 0x36, 0x02, 0x00,
+  0x20, 0x00, 0x28, 0x02, 0x00,
+], [[300, 0x12345678], [300, -1], [304, 0x7fffffff], [65535, 1], [-1, 1]]);
+ctl('mem_store16_readback', [I32, I32], [I32], [], [
+  0x20, 0x00, 0x20, 0x01, 0x3b, 0x01, 0x00,
+  0x20, 0x00, 0x2f, 0x01, 0x00,
+], [[310, 0x12345678], [312, -1], [312, 0xffff], [65535, 1]]);
+
+// call_indirect：表 [bin_add, bin_mul, _add1]，第 2 项签名不同用于类型校验
+// call_indirect 的 type 索引 1 = (i32,i32)->i32（Type 段按函数声明顺序去重）
+ctl('ind_call', [I32, I32], [I32], [], [
+  0x20, 0x00, 0x20, 0x01, 0x41, 0x00, 0x11, 0x01, 0x00,
+], [[2, 3], [-7, 3], [0x7fffffff, 1]]);
+ctl('ind_call_slot1', [I32, I32], [I32], [], [
+  0x20, 0x00, 0x20, 0x01, 0x41, 0x01, 0x11, 0x01, 0x00,
+], [[6, 7], [-3, 4], [0, 5]]);
+ctl('ind_dynamic', [I32, I32, I32], [I32], [], [
+  0x20, 0x01, 0x20, 0x02, 0x20, 0x00, 0x11, 0x01, 0x00,
+], [[0, 6, 7], [1, 6, 7], [2, 6, 7], [99, 1, 2]]);
+ctl('ind_type_mismatch', [I32, I32], [I32], [], [
+  0x20, 0x00, 0x20, 0x01, 0x41, 0x02, 0x11, 0x01, 0x00,
+], [[1, 2]]);
+
 // trap：unreachable
 ctl('trap_unreachable', [], [I32], [], [0x00], [[]]);
 
@@ -236,7 +282,22 @@ ctl('trap_unreachable', [], [I32], [], [0x00], [[]]);
 ctl('void_noop', [I32], [], [], [], [[1], [0]]);
 
 // ---------- 生成 + 用 V8 求期望值 ----------
-const wasm = buildModule(funcs, [{ offset: 0, bytes: [0x00, 0x7f, 0x80, 0xff, 0x11, 0x22, 0x33, 0x44] }]);
+const indexOf = (name) => {
+  const index = funcs.findIndex((f) => f.name === name);
+  if (index < 0) throw new Error(`缺少函数: ${name}`);
+  return index;
+};
+const wasm = buildModule(
+  funcs,
+  [{
+    offset: 0,
+    bytes: [
+      0x00, 0x7f, 0x80, 0xff, 0x11, 0x22, 0x33, 0x44,
+      0x78, 0x56, 0x34, 0x12, 0xfe, 0xff, 0x7f, 0x80,
+    ],
+  }],
+  [indexOf('bin_add'), indexOf('bin_mul'), indexOf('_add1')],
+);
 const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm));
 
 const lines = ['# 由 tools/wasm-corpus/generate.mjs 生成，期望值来自 V8；请勿手改', '# name\targs\texpected'];
