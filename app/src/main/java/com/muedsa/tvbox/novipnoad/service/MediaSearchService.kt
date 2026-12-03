@@ -4,6 +4,7 @@ import com.muedsa.tvbox.api.data.MediaCard
 import com.muedsa.tvbox.api.data.MediaCardRow
 import com.muedsa.tvbox.api.service.IMediaSearchService
 import com.muedsa.tvbox.novipnoad.NoVipNoadConst
+import com.muedsa.tvbox.novipnoad.util.TitleParser
 import com.muedsa.tvbox.tool.checkSuccess
 import com.muedsa.tvbox.tool.feignChrome
 import com.muedsa.tvbox.tool.get
@@ -30,13 +31,18 @@ class MediaSearchService(
                 val aEl = it.selectFirst(".item-thumbnail a")!!
                 val imgEl = it.selectFirst(".item-thumbnail img")!!
                 val detailUrl = aEl.attr("href").removePrefix(NoVipNoadConst.URL)
+                // 标题统一拆成「正题 + 类型」；带【类型】前缀时优先用类型作子标题
+                val parsed = TitleParser.parse(it.selectFirst(".item-head h3")!!.text())
+                val subtitle = parsed.subtitle.ifEmpty {
+                    it.selectFirst(".blog-excerpt")?.text()?.trim().orEmpty()
+                }
                 MediaCard(
                     id = detailUrl,
-                    title = it.selectFirst(".item-head h3")!!.text().trim(),
+                    title = parsed.title,
                     detailUrl = detailUrl,
                     coverImageUrl = imgEl.attr("data-original"),
                     coverImageHttpHeaders = NoVipNoadConst.IMAGE_HTTP_HEADERS,
-                    subTitle = it.selectFirst(".blog-excerpt")?.text()?.trim()
+                    subTitle = subtitle.ifEmpty { null },
                 )
             }
         )

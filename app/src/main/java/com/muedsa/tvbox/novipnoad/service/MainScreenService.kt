@@ -4,6 +4,7 @@ import com.muedsa.tvbox.api.data.MediaCard
 import com.muedsa.tvbox.api.data.MediaCardRow
 import com.muedsa.tvbox.api.service.IMainScreenService
 import com.muedsa.tvbox.novipnoad.NoVipNoadConst
+import com.muedsa.tvbox.novipnoad.util.TitleParser
 import com.muedsa.tvbox.tool.checkSuccess
 import com.muedsa.tvbox.tool.feignChrome
 import com.muedsa.tvbox.tool.get
@@ -31,10 +32,13 @@ class MainScreenService(
                     val aEl = itemEl.selectFirst(".item-thumbnail a")!!
                     val imgEl = itemEl.selectFirst(".item-thumbnail img")!!
                     val detailUrl = aEl.attr("href").removePrefix(NoVipNoadConst.URL)
+                    // 站点标题统一是「【类型】正题【字幕】」，列表只展示正题，类型进子标题
+                    val parsed = TitleParser.parse(itemEl.selectFirst(".item-head h3")!!.text())
                     MediaCard(
                         id = detailUrl,
-                        title = itemEl.selectFirst(".item-head h3")!!.text().trim(),
+                        title = parsed.title,
                         detailUrl = detailUrl,
+                        subTitle = parsed.subtitle.ifEmpty { null },
                         coverImageUrl = imgEl.attr("data-original"),
                         coverImageHttpHeaders = NoVipNoadConst.IMAGE_HTTP_HEADERS,
                     )

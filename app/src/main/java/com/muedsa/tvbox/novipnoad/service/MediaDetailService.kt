@@ -17,6 +17,7 @@ import com.muedsa.tvbox.novipnoad.model.PlayInfo
 import com.muedsa.tvbox.novipnoad.model.VKey
 import com.muedsa.tvbox.novipnoad.model.VideoUrlInfo
 import com.muedsa.tvbox.novipnoad.util.JsonDecrypt
+import com.muedsa.tvbox.novipnoad.util.TitleParser
 import com.muedsa.tvbox.novipnoad.wasmcheck.CkeyVkeyExtractor
 import com.muedsa.tvbox.tool.ChromeUserAgent
 import com.muedsa.tvbox.tool.LenientJson
@@ -43,7 +44,9 @@ class MediaDetailService(
             .parseHtml()
         val body = doc.body()
         val videoItemEl = body.selectFirst("#content .video-item")!!
-        val title = videoItemEl.selectFirst("h1")!!.text().trim()
+        // 详情标题与列表统一：只展示正题，前缀里的类型进子标题
+        val parsedTitle = TitleParser.parse(videoItemEl.selectFirst("h1")!!.text())
+        val title = parsedTitle.title
         val imgUrl = doc.head().selectFirst("meta[property=\"og:image\"]")
             ?.attr("content")
             ?: ""
@@ -57,7 +60,7 @@ class MediaDetailService(
         return MediaDetail(
             id = mediaId,
             title = title,
-            subTitle = null,
+            subTitle = parsedTitle.subtitle.ifEmpty { null },
             description = description,
             detailUrl = detailUrl,
             backgroundImageUrl = imgUrl,
@@ -67,6 +70,7 @@ class MediaDetailService(
                 id = mediaId,
                 title = title,
                 detailUrl = detailUrl,
+                subTitle = parsedTitle.subtitle.ifEmpty { null },
                 coverImageUrl = imgUrl,
                 coverImageHttpHeaders = NoVipNoadConst.IMAGE_HTTP_HEADERS,
                 cardWidth = NoVipNoadConst.CARD_WIDTH,
@@ -126,17 +130,19 @@ class MediaDetailService(
                         if (it.children().isNotEmpty()) {
                             val aEl = it.selectFirst("a")!!
                             val detailUrl = aEl.attr("href").removePrefix(NoVipNoadConst.URL)
+                            val parsed = TitleParser.parse(
+                                it.selectFirst(".simple-navigation-item-content h4")!!.text(),
+                            )
                             MediaCard(
                                 id = detailUrl,
-                                title = it.selectFirst(".simple-navigation-item-content h4")!!
-                                    .text()
-                                    .trim(),
+                                title = parsed.title,
                                 detailUrl = detailUrl,
+                                subTitle = parsed.subtitle.ifEmpty { null },
                                 backgroundColor = NoVipNoadConst.CARD_COLORS[index % NoVipNoadConst.CARD_COLORS.size]
                             )
                         } else null
                     }
-            if (navItemCards.isEmpty()) {
+            if (navItemCards.isNotEmpty()) {
                 add(
                     MediaCardRow(
                         title = "Next&Previous",
@@ -152,15 +158,18 @@ class MediaDetailService(
                     val aEl = it.selectFirst(".item-thumbnail a")!!
                     val imgEl = it.selectFirst(".item-thumbnail img")!!
                     val detailUrl = aEl.attr("href").removePrefix(NoVipNoadConst.URL)
+                    // 关联视频与列表一致：正题 + 类型子标题
+                    val parsed = TitleParser.parse(it.selectFirst(".item-head h3")!!.text())
                     MediaCard(
                         id = detailUrl,
-                        title = it.selectFirst(".item-head h3")!!.text().trim(),
+                        title = parsed.title,
                         detailUrl = detailUrl,
+                        subTitle = parsed.subtitle.ifEmpty { null },
                         coverImageUrl = imgEl.attr("data-original"),
                         coverImageHttpHeaders = NoVipNoadConst.IMAGE_HTTP_HEADERS,
                     )
                 }
-            if (navItemCards.isEmpty()) {
+            if (relatedItemCards.isNotEmpty()) {
                 add(
                     MediaCardRow(
                         title = "关联视频",
