@@ -1,6 +1,6 @@
 [versions]
 agp = "9.5.2"
-kotlin = "2.4.21"
+kotlin = "2.5.0"
 tvboxApi = "12.1.0"
 junit4 = "4.13.2"
 kotlinxCoroutinesTest = "1.11.0"
